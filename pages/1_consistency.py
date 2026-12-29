@@ -52,6 +52,7 @@ st.set_page_config(
     layout="wide"
 )
 
+st.page_link("app.py", label="回首頁", icon="🏠")
 st.title("🔗 Citation × References 一致性檢查")
 
 st.write(

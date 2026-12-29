@@ -1,0 +1,3 @@
+[client]
+# 隱藏側邊欄的頁面清單，各頁的設定欄位仍會顯示
+showSidebarNavigation = false

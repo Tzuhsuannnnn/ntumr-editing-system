@@ -31,6 +31,7 @@ from reference_checker import (
 # Streamlit 頁面
 # ============================================================
 st.set_page_config(page_title="AI 文獻查證與 Crossref 比對工具", layout="wide")
+st.page_link("app.py", label="回首頁", icon="🏠")
 st.title("📚 References 文獻自動查證與 Crossref 比對系統")
 st.write(
     "上傳包含 Reference / DOI 的 CSV 或 Excel，系統會先確認文獻身份，"
