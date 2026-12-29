@@ -7,8 +7,9 @@
 
 ## 第一次使用
 
-1. **安裝 Python**（已經裝好的話跳過）
+1. **安裝 Python**（已經有 64 位元的 3.11、3.12、3.13 或 3.14 的話跳過）
    下載 [Python 3.13.17（64 位元）](https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe)，執行後先勾選「Add python.exe to PATH」，再按「Install Now」。
+   如果電腦已經有其他版本的 Python，請**不要**勾選「Add python.exe to PATH」，直接按「Install Now」，以免影響原本的程式。
 2. **下載程式**
    在 GitHub 頁面按綠色的「Code」，再按「Download ZIP」。
 3. **解壓縮**

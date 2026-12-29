@@ -20,7 +20,7 @@ set "PYCMD="
 
 rem --- Reuse the existing environment when it still works ---
 if not exist "%VPY%" goto find_python
-"%VPY%" -c "import sys,sysconfig;sys.exit(0 if (3,12)<=sys.version_info[:2]<=(3,14) and sysconfig.get_platform()=='win-amd64' else 1)" >nul 2>nul || goto find_python
+"%VPY%" -c "import sys,sysconfig;sys.exit(0 if (3,11)<=sys.version_info[:2]<=(3,14) and sysconfig.get_platform()=='win-amd64' else 1)" >nul 2>nul || goto find_python
 fc /b "requirements.txt" "%MARK%" >nul 2>nul && goto run_app
 goto install
 
@@ -28,6 +28,7 @@ goto install
 call :try_python py -3.13
 call :try_python py -3.14
 call :try_python py -3.12
+call :try_python py -3.11
 call :try_python python
 if not defined PYCMD goto no_python
 
@@ -74,8 +75,8 @@ popd
 endlocal
 exit /b
 
-rem --- Remember the first command that is 64-bit Python 3.12 to 3.14 ---
+rem --- Remember the first command that is 64-bit Python 3.11 to 3.14 ---
 :try_python
 if defined PYCMD exit /b 0
-%* -c "import sys,sysconfig;sys.exit(0 if (3,12)<=sys.version_info[:2]<=(3,14) and sysconfig.get_platform()=='win-amd64' else 1)" >nul 2>nul && set "PYCMD=%*"
+%* -c "import sys,sysconfig;sys.exit(0 if (3,11)<=sys.version_info[:2]<=(3,14) and sysconfig.get_platform()=='win-amd64' else 1)" >nul 2>nul && set "PYCMD=%*"
 exit /b 0

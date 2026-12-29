@@ -3,8 +3,11 @@
 請安裝 Python 3.13（64 位元）：
 1. 開啟這個網址下載安裝檔：
    https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe
-2. 執行安裝檔，先勾選最下面的「Add python.exe to PATH」，再按「Install Now」。
+2. 執行安裝檔：
+   - 電腦原本沒有 Python：先勾選「Add python.exe to PATH」，再按「Install Now」。
+   - 電腦已經有其他版本的 Python：不要勾選「Add python.exe to PATH」，
+     直接按「Install Now」，以免影響原本的程式。
 3. 安裝完成後關閉這個視窗，再點兩下「啟動校稿工具.bat」。
 
-如果電腦已經有 Python，可能是版本不合。本工具需要 64 位元的 3.12、3.13 或 3.14。
+如果電腦已經有 Python，可能是版本不合。本工具需要 64 位元的 3.11、3.12、3.13 或 3.14。
 不必移除原本的 Python，另外安裝 3.13 即可。
