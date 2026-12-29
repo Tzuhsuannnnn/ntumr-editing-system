@@ -1,0 +1,17 @@
+.DS_Store
+/tests/testdata/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.env
+
+
+# 稿件與測試資料不要上傳
+*.docx
+*.doc
+*.xlsx
+*.xls
+*.csv
+*.pdf

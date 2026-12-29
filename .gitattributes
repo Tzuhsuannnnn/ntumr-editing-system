@@ -1,0 +1,3 @@
+# Windows 啟動檔必須保留 CRLF 換行，不讓 git 自動轉換
+*.bat -text
+windows_messages/*.txt -text
