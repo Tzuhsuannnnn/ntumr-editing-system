@@ -21,6 +21,12 @@ from utils.chinese import (
     parse_chinese_reference,
 )
 from utils.lang import is_chinese, reference_author_part
+from utils.page_text import (
+    CONSISTENCY_DESCRIPTION,
+    CONSISTENCY_ICON,
+    CONSISTENCY_NAME,
+    CONSISTENCY_TITLE,
+)
 
 
 content_checker_path = (
@@ -48,23 +54,15 @@ content_checker_spec.loader.exec_module(
 # ============================================================
 
 st.set_page_config(
-    page_title="Citation–Reference 一致性檢查",
+    page_title=CONSISTENCY_NAME,
     layout="wide"
 )
 
 st.page_link("app.py", label="回首頁", icon="🏠")
-st.title("🔗 Citation × References 一致性檢查")
+st.title(f"{CONSISTENCY_ICON} {CONSISTENCY_TITLE}")
 
-st.write(
-    """
-    本工具檢查兩個方向：
-
-    1. **前 → 後**：內文引用的文獻，是否都有列在 References。
-    2. **後 → 前**：References 中的文獻，是否真的有在內文被引用。
-
-    建議上傳 Word (.docx)，目前版本以 Author–Year citation style 為主。
-    """
-)
+st.markdown(CONSISTENCY_DESCRIPTION)
+st.caption("請上傳 .docx 檔，目前版本以 Author–Year citation style 為主。")
 
 
 # ============================================================

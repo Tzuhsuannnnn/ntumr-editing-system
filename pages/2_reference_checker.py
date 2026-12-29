@@ -25,19 +25,22 @@ from reference_checker import (
     metadata_labels,
     load_reference_rich_text,
 )
+from utils.page_text import (
+    REFERENCE_DESCRIPTION,
+    REFERENCE_ICON,
+    REFERENCE_NAME,
+    REFERENCE_TITLE,
+)
 
 
 # ============================================================
 # Streamlit 頁面
 # ============================================================
-st.set_page_config(page_title="AI 文獻查證與 Crossref 比對工具", layout="wide")
+st.set_page_config(page_title=REFERENCE_NAME, layout="wide")
 st.page_link("app.py", label="回首頁", icon="🏠")
-st.title("📚 References 文獻自動查證與 Crossref 比對系統")
-st.write(
-    "上傳包含 Reference / DOI 的 CSV 或 Excel，系統會先確認文獻身份，"
-    "再依文獻類型檢查 DOI、Title、Authors、Year，以及期刊、專書或書章的專屬欄位；"
-    "另會檢查可由 Crossref 資料辨識的英文文獻排序。"
-)
+st.title(f"{REFERENCE_ICON} {REFERENCE_TITLE}")
+st.markdown(REFERENCE_DESCRIPTION)
+st.caption("檔案需包含 Reference 欄位，DOI 欄位可有可無。排序只檢查可由 Crossref 資料辨識的英文文獻。")
 
 st.sidebar.header("設定參數")
 email = st.sidebar.text_input(
