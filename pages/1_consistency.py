@@ -397,7 +397,9 @@ def name_mismatches(citation, references):
         if not reference_spellings:
             continue
 
-        for spelling in find_name_spellings(citation["Citation"], surname):
+        for spelling in find_name_spellings(
+            strip_possessives(citation["Citation"]), surname
+        ):
             accent, case, in_reference = compare_spelling(
                 spelling,
                 reference_spellings,
@@ -819,6 +821,19 @@ def generic_first_author(
     return tokens[-1]
 
 
+# 姓氏後的所有格：Ragin’s、Jones’、et al.’s。
+# 後面要接逗號、括號、年份、and 或結尾才算，O’Reilly 這類姓氏不受影響。
+POSSESSIVE = reg.compile(
+    r"(?:(?<=\p{Latin}|\bal\.)['’‘]s|(?<=s|\bal\.?)['’‘])"
+    r"(?=\s*(?:$|[,，;；(（&]|(?:19|20)\d{2}|(?:and|et|與)\s))",
+    flags=reg.I,
+)
+
+
+def strip_possessives(text):
+    return POSSESSIVE.sub("", str(text))
+
+
 def extract_citation_first_author(author_text):
 
     first_part = reg.split(
@@ -829,7 +844,7 @@ def extract_citation_first_author(author_text):
         r"&|"
         r"et\s+al\.?"
         r")\s*",
-        author_text,
+        strip_possessives(author_text),
         maxsplit=1,
         flags=reg.I
     )[0]
@@ -886,12 +901,7 @@ def extract_citation_author_sequence(author_text):
         flags=reg.I,
     ).strip(" ,.;:，；。()（）")
 
-    text = reg.sub(
-        r"['’]s\s*$",
-        "",
-        text,
-        flags=reg.I,
-    ).strip()
+    text = strip_possessives(text).strip()
 
     if reg.search(
         r"\bet\s+al\.?\b|等人",
@@ -991,6 +1001,8 @@ def extract_citation_author_records(author_text):
         text,
         flags=reg.I,
     ).strip(" ,.;:，；。()（）")
+
+    text = strip_possessives(text)
 
     text = reg.split(
         r"\s+et\s+al\.?\b|等人",
@@ -1245,7 +1257,9 @@ def extract_citations(
         rf")"
     )
 
-    possessive_suffix = r"(?:['’]s)?"
+    possessive_suffix = r"(?:['’‘]s|(?<=\bal\.?)['’‘])?"
+    # Jones’ (2001)：只有 References 裡的作者才這樣讀，避免把引號當成所有格
+    known_possessive_suffix = r"(?:['’‘]s|(?<=s|\bal\.?)['’‘])?"
 
     # --------------------------------------------------------
     # Narrative known-author regex
@@ -1263,7 +1277,7 @@ def extract_citations(
             rf"(?!\p{{Latin}})"
             rf"(?:\s*,\s*(?P<initials>(?:[A-ZÀ-ÖØ-Þ]\.?\s*){{1,4}}))?"
             rf"(?:\s*,?\s*{coauthor_expression})?"
-            rf"{possessive_suffix}"
+            rf"{known_possessive_suffix}"
             # 容許括號前多打一個逗號（Smith, (2020)），讀進來後由內文格式第 8 條提示
             rf"(?:\s*[,，])?"
             rf"\s*"
@@ -1477,8 +1491,8 @@ def extract_citations(
 
                 first_author, author_norm = (
                     detect_author(
-                        match.group(
-                            "author"
+                        strip_possessives(
+                            match.group("author")
                         ),
                         alias_map,
                         display_name
@@ -1586,8 +1600,8 @@ def extract_citations(
 
             first_author, author_norm = (
                 detect_author(
-                    match.group(
-                        "author"
+                    strip_possessives(
+                        match.group("author")
                     ),
                     alias_map,
                     display_name
@@ -2139,7 +2153,9 @@ def unmatched_citation_issue(citation, references):
     return (
         "MISSING_REFERENCE",
         "【直接加註解，請作者調整】\n"
-        "References 中未找到此筆文獻，請作者協助增補。",
+        "References 中未找到此筆文獻，請作者協助增補。\n"
+        "註：許多格式錯誤都可能導致此問題，例如："
+        "References 姓氏後沒有加逗點。請自行判斷處理。",
     )
 
 
@@ -2293,6 +2309,7 @@ def build_reports(
     # 每錯一處列一列，依內文出現順序，附上那一處的頁碼與前後文
     forward_rows = []
     reported_name_mismatches = set()
+    reported_possessives = set()
 
     for index, citation in enumerate(citations):
         occurrence = citation_occurrence(citation)
@@ -2301,6 +2318,20 @@ def build_reports(
         # 合寫多個年份的問題，整個引註只報一次
         if occurrence in multi_year_issues:
             issues.append(multi_year_issues.pop(occurrence))
+
+        # 姓氏後的所有格，同一處只報一次
+        if (
+            occurrence not in reported_possessives
+            and POSSESSIVE.search(citation["Citation"])
+        ):
+            reported_possessives.add(occurrence)
+            issues.append(
+                (
+                    "POSSESSIVE_NAME",
+                    "【格式需查核】\n"
+                    "引註姓氏後不應加所有格（’s），請改寫。",
+                )
+            )
 
         # 姓名重音符號、大小寫；合寫多個年份時，同樣的姓名問題只報一次
         mismatches = tuple(name_mismatches(citation, references))
