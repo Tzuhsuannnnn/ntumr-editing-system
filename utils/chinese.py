@@ -2,6 +2,7 @@ import regex as reg
 import unicodedata
 
 from .lang import is_chinese
+from .years import expand_years, segment_split_pattern, year_list
 
 
 YEAR_TOKEN = (
@@ -10,6 +11,8 @@ YEAR_TOKEN = (
     r"n\.d\.|出版中"
 )
 YEAR_PATTERN = reg.compile(YEAR_TOKEN, flags=reg.I)
+# 合寫多個年份：（王大明，2020，2024）
+YEAR_LIST_PATTERN = reg.compile(year_list(YEAR_TOKEN), flags=reg.I)
 BRACKET_PATTERN = reg.compile(
     r"(?P<open>（|\()(?P<content>[^（）()]*)"
     r"(?P<close>）|\))"
@@ -34,6 +37,15 @@ def _normalize_chinese_year(year_raw: str) -> str:
         return str(int(roc_match.group(1)) + 1911)
 
     return year_raw.lower().strip()
+
+
+def _normalize_chinese_years(years_text: str) -> list[str]:
+    return list(
+        dict.fromkeys(
+            _normalize_chinese_year(year)
+            for year in expand_years(years_text, YEAR_TOKEN)
+        )
+    )
 
 
 def _clean_author_part(author_part: str) -> str:
@@ -107,7 +119,11 @@ def _parenthetical_chinese_citations(
     citations = []
     for bracket_match in BRACKET_PATTERN.finditer(text):
         content = bracket_match.group("content")
-        separators = list(reg.finditer(r"[；;]", content))
+        separators = list(
+            reg.finditer(
+                segment_split_pattern(YEAR_TOKEN), content, flags=reg.I
+            )
+        )
         segment_bounds = [
             (0, separators[0].start() if separators else len(content))
         ]
@@ -139,11 +155,16 @@ def _parenthetical_chinese_citations(
                 continue
 
             raw_segment = segment.strip()
+            years_text = YEAR_LIST_PATTERN.match(
+                segment, year_match.start()
+            ).group(0)
             leading_space = len(segment) - len(segment.lstrip())
             citations.append(
                 {
                     "authors": authors,
                     "year": _normalize_chinese_year(year_match.group(0)),
+                    "years": _normalize_chinese_years(years_text),
+                    "years_text": years_text,
                     "et_al": bool(ET_AL_PATTERN.search(author_part)),
                     "raw": raw_segment,
                     "position": (
@@ -201,7 +222,7 @@ def _narrative_chinese_citations(
         rf"(?P<et_al>\s*等人?)?"
         rf"(?:\s*[,，])?"
         rf"\s*(?P<open>（|\()"
-        rf"\s*(?P<year>{YEAR_TOKEN})\s*"
+        rf"\s*(?P<years>{year_list(YEAR_TOKEN)})\s*"
         rf"(?P<close>）|\))",
         flags=reg.I,
     )
@@ -217,7 +238,9 @@ def _narrative_chinese_citations(
         citations.append(
             {
                 "authors": authors,
-                "year": _normalize_chinese_year(match.group("year")),
+                "year": _normalize_chinese_years(match.group("years"))[0],
+                "years": _normalize_chinese_years(match.group("years")),
+                "years_text": match.group("years"),
                 "et_al": bool(match.group("et_al")),
                 "raw": match.group(0),
                 "position": match.start(),

@@ -3,22 +3,26 @@ import pandas as pd
 import regex as reg
 from pathlib import Path
 
-from docx import Document
-from docx.document import Document as DocumentClass
-from docx.table import Table
-from docx.text.paragraph import Paragraph
-from docx.oxml.table import CT_Tbl
-from docx.oxml.text.paragraph import CT_P
-from docx.oxml.ns import qn
 from io import BytesIO
 from collections import defaultdict, Counter
 from unidecode import unidecode
+import unicodedata
 import importlib.util
 
 from utils.chinese import (
+    YEAR_TOKEN as CHINESE_YEAR_TOKEN,
     extract_chinese_citations,
     normalize_chinese_author,
     parse_chinese_reference,
+)
+from utils.docx_reader import (
+    DEFAULT_REFERENCE_HEADING,
+    DEFAULT_STOP_HEADING,
+    REFERENCE_HEADING_HELP,
+    STOP_HEADING_HELP,
+    find_reference_end,
+    find_reference_section,
+    read_docx,
 )
 from utils.lang import is_chinese, reference_author_part
 from utils.page_text import (
@@ -26,6 +30,14 @@ from utils.page_text import (
     CONSISTENCY_ICON,
     CONSISTENCY_NAME,
     CONSISTENCY_TITLE,
+    HEADING_REMINDER,
+)
+from utils.years import (
+    YEAR,
+    expand_years,
+    join_years,
+    segment_split_pattern,
+    year_list,
 )
 
 
@@ -69,6 +81,8 @@ st.caption("請上傳 .docx 檔，目前版本以 Author–Year citation style �
 # Upload
 # ============================================================
 
+st.warning(HEADING_REMINDER, icon="⚠️")
+
 uploaded_file = st.file_uploader(
     "上傳論文全文 Word 檔案",
     type=["docx"]
@@ -83,14 +97,14 @@ st.sidebar.header("⚙️ 文件設定")
 
 reference_heading = st.sidebar.text_input(
     "References 章節標題",
-    value="參考文獻",
-    help="例如：參考文獻、References、Bibliography"
+    value=DEFAULT_REFERENCE_HEADING,
+    help=REFERENCE_HEADING_HELP
 )
 
 stop_heading = st.sidebar.text_input(
     "References 結束標題（可留空）",
-    value="Author Biography",
-    help="例如 Author Biography、作者簡介、附錄。留空則自動判斷。"
+    value=DEFAULT_STOP_HEADING,
+    help=STOP_HEADING_HELP
 )
 
 
@@ -114,93 +128,13 @@ def normalize_year(year):
 def extract_citation_years(year_text):
     return [
         normalize_year(year)
-        for year in reg.findall(
-            r"(?:19|20)\d{2}[a-z]?",
-            str(year_text),
-            flags=reg.I,
-        )
+        for year in expand_years(year_text)
     ]
 
 
 def base_year(year):
     m = reg.match(r"\d{4}", str(year))
     return m.group(0) if m else str(year)
-
-
-# ============================================================
-# DOCX extraction
-# ============================================================
-
-def read_docx(uploaded_file):
-
-    doc = Document(uploaded_file)
-    paragraphs = []
-    page_numbers = []
-    page_number = 1
-
-    for block in iter_block_items(doc):
-
-        page_breaks = count_page_breaks(block)
-
-        if isinstance(block, Paragraph):
-            text = block.text.strip()
-            if text:
-                paragraphs.append(text)
-                page_numbers.append(page_number)
-
-        elif isinstance(block, Table):
-            for row in block.rows:
-                cells = []
-                for cell in row.cells:
-                    cell_text = " ".join(
-                        p.text.strip()
-                        for p in cell.paragraphs
-                        if p.text.strip()
-                    )
-                    if cell_text:
-                        cells.append(cell_text)
-                if cells:
-                    paragraphs.append(" | ".join(cells))
-                    page_numbers.append(page_number)
-
-        page_number += page_breaks
-
-    return paragraphs, page_numbers
-
-
-def count_page_breaks(block):
-
-    count = 0
-
-    for element in block._element.iter():
-
-        if element.tag == qn("w:lastRenderedPageBreak"):
-            count += 1
-
-        elif (
-            element.tag == qn("w:br")
-            and element.get(qn("w:type")) == "page"
-        ):
-            count += 1
-
-    return count
-
-
-def iter_block_items(parent):
-
-    if isinstance(parent, DocumentClass):
-        parent_element = parent.element.body
-
-    else:
-        parent_element = parent._tc
-
-    for child in parent_element.iterchildren():
-
-        if isinstance(child, CT_P):
-            yield Paragraph(child, parent)
-
-        elif isinstance(child, CT_Tbl):
-            yield Table(child, parent)
 
 
 def is_author_omission(text):
@@ -211,58 +145,6 @@ def is_author_omission(text):
             str(text).strip(),
         )
     )
-
-
-def extract_reference_authors(authors_block):
-
-    cleaned_block = authors_block.strip(" .(,;")
-
-    authors = []
-
-    author_chunks = reg.split(
-        r"\s+(?:and|&|與)\s+|\s*;\s*",
-        cleaned_block,
-        flags=reg.I,
-    )
-
-    for chunk in author_chunks:
-        chunk = chunk.strip(" .")
-
-        if not chunk:
-            continue
-
-        author_matches = reg.findall(
-            r"(?:^|,\s*)"
-            r"(?P<family>[^,]+?)"
-            r"\s*,\s*"
-            r"(?:"
-            r"[A-ZÀ-ÖØ-Þ]\.\s*|"
-            r"[A-ZÀ-ÖØ-Þ](?=\s|$|[,&;])"
-            r"){1,8}"
-            r"(?=,|$)",
-            chunk,
-            flags=reg.I,
-        )
-
-        if author_matches:
-            families = author_matches
-        elif "," in chunk:
-            families = [chunk.split(",", 1)[0].strip()]
-        else:
-            families = [chunk.strip()]
-
-        for family in families:
-            family = reg.sub(
-                r"^(?:and|&|與)\s+",
-                "",
-                family,
-                flags=reg.I,
-            ).strip(" .")
-
-            if family:
-                authors.append(family)
-
-    return authors
 
 
 def extract_first_author_initials(authors_block):
@@ -375,18 +257,7 @@ def extract_reference_author_records(authors_block):
             }
         )
 
-    if records:
-        return records
-
-    return [
-        {
-            "Surname": normalize_name(author),
-            "Initials": "",
-        }
-        for author in extract_reference_authors(
-            authors_block
-        )
-    ]
+    return records
 
 
 def author_records_match(
@@ -425,95 +296,130 @@ def author_records_match(
 
 
 # ============================================================
-# Detect References section
+# 姓名重音符號與大小寫
+# 配對時不看重音符號與大小寫（normalize_name），對到文獻後再比原字
 # ============================================================
 
-def find_reference_section(
-    paragraphs,
-    custom_heading
-):
+def name_letters(name):
+    """只留字母與重音符號；連字號、撇號、空格與 Unicode 存法不同都視為相同。"""
 
-    candidates = [
-        custom_heading,
-        "參考文獻",
-        "References",
-        "Reference",
-        "Bibliography"
+    text = unicodedata.normalize("NFKC", str(name))
+
+    return reg.sub(r"[^\p{L}\p{M}]", "", text)
+
+
+def find_name_spellings(text, surname):
+    """在原文裡找出不看重音符號與大小寫時等於 surname 的所有寫法。"""
+
+    words = [
+        word.strip(".")
+        for word in reg.findall(r"[^\s,;:&()（），；、]+", str(text))
     ]
+    size = len(surname.split())
 
-    candidates = [
-        x.strip().lower()
-        for x in candidates
-        if x and x.strip()
-    ]
-
-    for i, p in enumerate(paragraphs):
-
-        cleaned = (
-            p.strip()
-            .lower()
-            .replace(" ", "")
+    return list(
+        dict.fromkeys(
+            " ".join(words[i:i + size])
+            for i in range(len(words) - size + 1)
+            if normalize_name(" ".join(words[i:i + size])) == surname
         )
+    )
 
-        for heading in candidates:
 
-            h = heading.replace(
-                " ",
-                ""
+def is_sentence_start(text_before):
+    """引註是否在句首（含段落與表格儲存格開頭）；句首的 van 會寫成 Van。"""
+
+    text_before = str(text_before).rstrip(" \t\n\xa0\"'“”‘’(（[")
+
+    return not text_before or text_before[-1] in ".!?:|。！？："
+
+
+def compare_spelling(spelling, reference_spellings, sentence_start=False):
+    """回傳 (重音符號不同, 大小寫不同, 用來對照的 References 寫法)。"""
+
+    letters = name_letters(spelling)
+    same_accent = [
+        candidate
+        for candidate in reference_spellings
+        if name_letters(candidate).lower() == letters.lower()
+    ]
+    accent_differs = not same_accent
+    candidates = same_accent or reference_spellings
+
+    def case_key(text):
+        # 重音符號另外比，這裡去掉，才不會重複提示
+        return unidecode(name_letters(text))
+
+    allowed = {case_key(candidate) for candidate in candidates}
+
+    if sentence_start:
+        allowed |= {key[:1].upper() + key[1:] for key in allowed}
+
+    return accent_differs, case_key(spelling) not in allowed, candidates[0]
+
+
+def name_mismatches(citation, references):
+    """內文與 References 的姓名寫法不同時，回傳 [(問題, 內文寫法, References 寫法)]。"""
+
+    if citation.get("Language") == "chinese":
+        return []
+
+    resolution = resolve_citation(citation, references)
+
+    if resolution["Status"] == "MATCHED":
+        candidates = [resolution["Reference"]]
+    else:
+        # 對不到單一文獻（例如年份不符）時，看同姓氏的文獻
+        candidates = resolution["Candidates"] or [
+            ref
+            for ref in references
+            if ref["Author Normalized"] == citation["Author Normalized"]
+        ]
+
+    mismatches = []
+
+    for position, record in enumerate(citation.get("Author Records", [])):
+        surname = record["Surname"]
+        first_author = citation["Author Normalized"]
+
+        # (see Kühner, 2025) 的 see 不是姓氏
+        if position == 0 and surname.endswith(f" {first_author}"):
+            surname = first_author
+
+        reference_spellings = [
+            spelling
+            for ref in candidates
+            for spelling in find_name_spellings(
+                ref.get("Authors Block", ""), surname
+            )
+        ]
+
+        if not reference_spellings:
+            continue
+
+        for spelling in find_name_spellings(citation["Citation"], surname):
+            accent, case, in_reference = compare_spelling(
+                spelling,
+                reference_spellings,
+                sentence_start=(
+                    position == 0 and citation.get("Sentence Start", False)
+                ),
             )
 
-            # 可抓：
-            # 參考文獻
-            # 伍、參考文獻
-            # References
-            if (
-                cleaned == h
-                or cleaned.endswith(h)
-            ):
+            if not (accent or case):
+                continue
 
-                return i
+            problem = "與".join(
+                label
+                for label, differs in (("重音符號", accent), ("大小寫", case))
+                if differs
+            )
+            mismatch = (problem, spelling, in_reference)
 
-    return None
+            if mismatch not in mismatches:
+                mismatches.append(mismatch)
 
-
-def find_reference_end(
-    paragraphs,
-    start_index,
-    custom_stop
-):
-
-    auto_stops = [
-        custom_stop,
-        "Author Biography",
-        "作者簡介",
-        "作者介紹",
-        "Appendix",
-        "附錄"
-    ]
-
-    auto_stops = [
-        x.strip().lower()
-        for x in auto_stops
-        if x and x.strip()
-    ]
-
-    for i in range(
-        start_index + 1,
-        len(paragraphs)
-    ):
-
-        text = paragraphs[i].strip().lower()
-
-        for stop in auto_stops:
-
-            if (
-                text == stop
-                or text.startswith(stop)
-            ):
-
-                return i
-
-    return len(paragraphs)
+    return mismatches
 
 
 # ============================================================
@@ -580,13 +486,6 @@ def parse_reference_entry(
 
         return None
 
-    authors = extract_reference_authors(
-        authors_block
-    )
-
-    if not authors:
-        authors = [first_author]
-
     first_author_initials = (
         extract_first_author_initials(
             authors_block
@@ -619,8 +518,8 @@ def parse_reference_entry(
     )
 
     authors_key = tuple(
-        normalize_name(author)
-        for author in authors
+        record["Surname"]
+        for record in author_records
     )
 
     duplicate_key = (
@@ -635,7 +534,6 @@ def parse_reference_entry(
         "Author Normalized": author_norm,
         "Year": year,
         "Authors": author_records,
-        "Author Surnames": authors,
         "Author Records": author_records,
         "Uses Et Al": bool(
             reg.search(
@@ -725,7 +623,6 @@ def parse_chinese_reference_entry(text, reference_number):
         "Year": parsed["year"],
         "Year Raw": parsed["year_raw"],
         "Authors": author_records,
-        "Author Surnames": authors,
         "Author Records": author_records,
         "Chinese Authors": authors,
         "Uses Et Al": False,
@@ -1200,11 +1097,15 @@ def detect_author(
 def make_excerpt(
     paragraph,
     search_text,
+    position,
     window=90
 ):
 
-    position = paragraph.find(
-        search_text
+    # 同一段落有好幾處相同的寫法時，取 position 所在的那一處
+    position = paragraph.rfind(
+        search_text,
+        0,
+        position + len(search_text)
     )
 
     if position == -1:
@@ -1285,6 +1186,10 @@ def extract_citations(
         key=len,
         reverse=True
     )
+    known_author_norms = {
+        r["Author Normalized"]
+        for r in references
+    }
     known_chinese_authors = sorted(
         {
             author
@@ -1365,8 +1270,7 @@ def extract_citations(
             rf"[（(]"
             rf"\s*"
             rf"(?P<years>"
-            rf"(?:19|20)\d{{2}}[a-z]?"
-            rf"(?:\s*,\s*(?:19|20)\d{{2}}[a-z]?)*"
+            rf"{year_list()}"
             rf")"
             rf"\s*"
             rf"[）)]",
@@ -1397,8 +1301,7 @@ def extract_citations(
         rf"[（(]"
         rf"\s*"
         rf"(?P<years>"
-        rf"(?:19|20)\d{{2}}[a-z]?"
-        rf"(?:\s*,\s*(?:19|20)\d{{2}}[a-z]?)*"
+        rf"{year_list()}"
         rf")"
         rf"\s*"
         rf"[）)]",
@@ -1437,8 +1340,9 @@ def extract_citations(
 
             # 分割多篇引用
             segments = reg.split(
-                r"[；;]",
-                content
+                segment_split_pattern(),
+                content,
+                flags=reg.I,
             )
 
             segment_offset = 0
@@ -1498,19 +1402,21 @@ def extract_citations(
                     segment_offset += len(segment) + 1
                     continue
 
-                year = normalize_year(
-                    year_match.group(1)
-                )
+                # (Smith, 2020, 2024)：每個年份各算一筆引註
+                years_text = year_match.group(1)
+
+                if (
+                    author_norm in known_author_norms
+                    or reg.search(r"(?:[,，]|\bal\.?|等人)$", before_year)
+                ):
+                    years_text = reg.compile(
+                        year_list(), flags=reg.I
+                    ).match(segment, year_match.start()).group(0)
 
                 first_author_initials = (
                     extract_citation_first_initials(
                         before_year
                     )
-                )
-
-                citation_key = (
-                    author_norm,
-                    year
                 )
 
                 author_sequence = (
@@ -1519,37 +1425,40 @@ def extract_citations(
                     )
                 )
 
-                citations.append(
-                    {
-                        "Paragraph": paragraph_number,
-                        "Position": match.start(1) + segment_offset,
-                        "Page": page_for(paragraph_number),
-                        "Citation Type": "Parenthetical",
-                        "Citation": segment.strip(),
-                        "Citation in Text": match.group(0),
-                        "First Author": first_author,
-                        "First Author Initials": first_author_initials,
-                        "Author Normalized": author_norm,
-                        "Author Sequence": author_sequence,
-                        "Author Records":
-                            extract_citation_author_records(
-                                before_year
+                for year in extract_citation_years(years_text):
+                    citations.append(
+                        {
+                            "Paragraph": paragraph_number,
+                            "Position": match.start(1) + segment_offset,
+                            "Page": page_for(paragraph_number),
+                            "Citation Type": "Parenthetical",
+                            "Citation": segment.strip(),
+                            "Citation in Text": match.group(0),
+                            "First Author": first_author,
+                            "First Author Initials": first_author_initials,
+                            "Author Normalized": author_norm,
+                            "Author Sequence": author_sequence,
+                            "Author Records":
+                                extract_citation_author_records(
+                                    before_year
+                                ),
+                            "Uses Et Al": bool(
+                                reg.search(
+                                    r"\bet\s+al\.?\b|等人",
+                                    segment,
+                                    flags=reg.I,
+                                )
                             ),
-                        "Uses Et Al": bool(
-                            reg.search(
-                                r"\bet\s+al\.?\b|等人",
-                                segment,
-                                flags=reg.I,
+                            "Year": year,
+                            "Years Text": years_text,
+                            "Key": (author_norm, year),
+                            "Context": make_excerpt(
+                                paragraph,
+                                match.group(0),
+                                match.start()
                             )
-                        ),
-                        "Year": year,
-                        "Key": citation_key,
-                        "Context": make_excerpt(
-                            paragraph,
-                            match.group(0)
-                        )
-                    }
-                )
+                        }
+                    )
 
                 segment_offset += len(segment) + 1
 
@@ -1605,6 +1514,9 @@ def extract_citations(
                         {
                             "Paragraph": paragraph_number,
                             "Position": match.start(),
+                            "Sentence Start": is_sentence_start(
+                                paragraph[:match.start()]
+                            ),
                             "Page": page_for(paragraph_number),
                             "Citation Type": "Narrative",
                             "Citation": match.group(0),
@@ -1627,13 +1539,15 @@ def extract_citations(
                                 )
                             ),
                             "Year": year,
+                            "Years Text": match.group("years"),
                             "Key": (
                                 author_norm,
                                 year
                             ),
                             "Context": make_excerpt(
                                 paragraph,
-                                match.group(0)
+                                match.group(0),
+                                match.start()
                             )
                         }
                     )
@@ -1709,6 +1623,9 @@ def extract_citations(
                     {
                         "Paragraph": paragraph_number,
                         "Position": match.start(),
+                        "Sentence Start": is_sentence_start(
+                            paragraph[:match.start()]
+                        ),
                         "Page": page_for(paragraph_number),
                         "Citation Type": "Narrative",
                         "Citation": match.group(0),
@@ -1731,13 +1648,15 @@ def extract_citations(
                             )
                         ),
                         "Year": year,
+                        "Years Text": match.group("years"),
                         "Key": (
                             author_norm,
                             year
                         ),
                         "Context": make_excerpt(
                             paragraph,
-                            match.group(0)
+                            match.group(0),
+                            match.start()
                         )
                     }
                 )
@@ -1756,39 +1675,41 @@ def extract_citations(
                 for author in normalized_authors
             ]
             author_normalized = normalized_authors[0]
-            year = chinese_citation["year"]
             raw_citation = chinese_citation["raw"]
 
-            citations.append(
-                {
-                    "Paragraph": paragraph_number,
-                    "Position": chinese_citation["position"],
-                    "Page": page_for(paragraph_number),
-                    "Citation Type": chinese_citation[
-                        "citation_type"
-                    ],
-                    "Citation": raw_citation,
-                    "Citation in Text": chinese_citation[
-                        "citation_in_text"
-                    ],
-                    "First Author": authors[0],
-                    "First Author Initials": "",
-                    "Author Normalized": author_normalized,
-                    "Author Sequence": tuple(normalized_authors),
-                    "Author Records": author_records,
-                    "Uses Et Al": chinese_citation["et_al"],
-                    "Year": year,
-                    "Key": (author_normalized, year),
-                    "Context": make_excerpt(
-                        paragraph,
-                        chinese_citation["citation_in_text"],
-                    ),
-                    "Language": "chinese",
-                    "Chinese Authors": authors,
-                    "Comma Style": chinese_citation["comma"],
-                    "Bracket Style": chinese_citation["bracket"],
-                }
-            )
+            for year in chinese_citation["years"]:
+                citations.append(
+                    {
+                        "Paragraph": paragraph_number,
+                        "Position": chinese_citation["position"],
+                        "Page": page_for(paragraph_number),
+                        "Citation Type": chinese_citation[
+                            "citation_type"
+                        ],
+                        "Citation": raw_citation,
+                        "Citation in Text": chinese_citation[
+                            "citation_in_text"
+                        ],
+                        "First Author": authors[0],
+                        "First Author Initials": "",
+                        "Author Normalized": author_normalized,
+                        "Author Sequence": tuple(normalized_authors),
+                        "Author Records": author_records,
+                        "Uses Et Al": chinese_citation["et_al"],
+                        "Year": year,
+                        "Years Text": chinese_citation["years_text"],
+                        "Key": (author_normalized, year),
+                        "Context": make_excerpt(
+                            paragraph,
+                            chinese_citation["citation_in_text"],
+                            chinese_citation["position"],
+                        ),
+                        "Language": "chinese",
+                        "Chinese Authors": authors,
+                        "Comma Style": chinese_citation["comma"],
+                        "Bracket Style": chinese_citation["bracket"],
+                    }
+                )
 
     # --------------------------------------------------------
     # 去除完全重複 extraction
@@ -2159,6 +2080,133 @@ def citation_style_issues(
     return issues
 
 
+def unmatched_citation_issue(citation, references):
+    """這一處引註對不到文獻時，回傳 (Status, 建議)；對得到時回傳 None。"""
+
+    matching_refs = [
+        ref
+        for ref in references
+        if ref["Citation Key"] == citation["Key"]
+    ]
+
+    # 同姓氏＋年份的文獻只有一筆時，視為有這筆文獻
+    if (
+        len(matching_refs) == 1
+        or resolve_citation(citation, references)["Status"] == "MATCHED"
+    ):
+        return None
+
+    if matching_refs:
+        return (
+            "AMBIGUOUS_REFERENCE",
+            "【直接加註解，請作者調整】存在多筆同姓氏同年份的 References。"
+            "請在內文引註加上第一作者名字首字縮寫。例：(Chen, Y., 2018)、(Chen, I., 2018)",
+        )
+
+    citation_year = citation["Year"]
+    same_author_refs = [
+        ref
+        for ref in references
+        if ref["Author Normalized"] == citation["Author Normalized"]
+    ]
+
+    if any(
+        base_year(ref["Year"]) == base_year(citation_year)
+        for ref in same_author_refs
+    ):
+        return (
+            "POSSIBLE_SUFFIX_MISMATCH",
+            "【直接加註解，請作者調整】"
+            f"同一作者有其他 {base_year(citation_year)} 年的 References。"
+            "請同步確認內文引註與 References 的 a/b/c… 後綴。"
+            "例：(Smith, 2020a)、(Smith, 2020b)；"
+            "Smith, A. 2020a.、________. 2020b.",
+        )
+
+    if same_author_refs:
+        same_author_references = "\n".join(
+            ref["Reference"]
+            for ref in same_author_refs
+        )
+        return (
+            "POSSIBLE_YEAR_MISMATCH",
+            "【校對人員查核修訂後，請作者確認】"
+            "請確認此筆 References 出版年份是否應為 "
+            f"{citation_year} (以紙本出版為準)。\n"
+            f"{same_author_references}",
+        )
+
+    return (
+        "MISSING_REFERENCE",
+        "【直接加註解，請作者調整】\n"
+        "References 中未找到此筆文獻，請作者協助增補。",
+    )
+
+
+def citation_occurrence(citation):
+    """同一處引註的識別；合寫多個年份時，各年份的這個值相同。"""
+
+    return (
+        citation["Paragraph"],
+        citation["Citation Type"],
+        citation["Position"],
+        citation["Citation"],
+    )
+
+
+def multi_year_issue(group, references):
+    """同一處引註合寫多個年份，例如 (Smith, 2020, 2024)。
+
+    回傳 (Status, 建議)；沒有問題或無法判斷時回傳 None。
+    """
+
+    if len({citation["Year"] for citation in group}) < 2:
+        return None
+
+    resolutions = [
+        resolve_citation(citation, references)
+        for citation in group
+    ]
+
+    # 有年份對不到文獻時，只報原本的找不到或無法區分
+    if any(item["Status"] != "MATCHED" for item in resolutions):
+        return None
+
+    matched = [item["Reference"] for item in resolutions]
+
+    if any(
+        ref["Author Records"] != matched[0]["Author Records"]
+        for ref in matched
+    ):
+        return (
+            "MULTI_YEAR_AUTHORS",
+            "【校對人員查核修訂後，請作者確認】\n"
+            "此引註包含多個年份，但各篇作者不同，請分開列出。\n"
+            + "\n".join(ref["Reference"] for ref in matched),
+        )
+
+    # 英文：(Smith, 2020, 2024)；中文：（王大明，2020，2024）
+    if group[0].get("Language") == "chinese":
+        separator, rule = "，", "全形逗號，逗號後不空格"
+        year_token = CHINESE_YEAR_TOKEN
+    else:
+        separator, rule = ", ", "半形逗號加一個空格"
+        year_token = YEAR
+
+    # Word 的不換行空格看起來和一般空格一樣，不算錯
+    years_text = group[0]["Years Text"].replace("\xa0", " ").strip()
+    expected = join_years(years_text, separator, year_token)
+
+    if years_text != expected:
+        return (
+            "YEAR_SEPARATOR",
+            "【校對人員直接修訂】\n"
+            f"同一引註包含多個年份時，年份之間應使用{rule}。例：{expected}",
+        )
+
+    return None
+
+
 def build_reports(
     references,
     citations
@@ -2169,31 +2217,6 @@ def build_reports(
         for ref in references
     )
 
-    citation_reference_counter = Counter(
-        ref["Citation Key"]
-        for ref in references
-    )
-
-    citation_groups = defaultdict(
-        list
-    )
-
-    for citation in citations:
-
-        citation_groups[
-            citation["Key"]
-        ].append(
-            citation
-        )
-
-    citation_keys = set(
-        citation_groups.keys()
-    )
-
-    reference_keys = set(
-        citation_reference_counter.keys()
-    )
-
     first_mention_indices = {}
 
     for index, citation in enumerate(citations):
@@ -2202,7 +2225,19 @@ def build_reports(
             index,
         )
 
+    occurrence_groups = defaultdict(list)
+
+    for citation in citations:
+        occurrence_groups[citation_occurrence(citation)].append(citation)
+
+    multi_year_issues = {
+        occurrence: issue
+        for occurrence, group in occurrence_groups.items()
+        if (issue := multi_year_issue(group, references))
+    }
+
     style_issues_by_index = {}
+    reported_style_issues = set()
 
     for index, citation in enumerate(citations):
         resolution = resolve_citation(
@@ -2223,6 +2258,27 @@ def build_reports(
             ],
         )
 
+        occurrence = citation_occurrence(citation)
+
+        # 各篇作者不同時已提示要分開列，不再另外要求列完整作者
+        if (
+            multi_year_issues.get(occurrence, ("",))[0]
+            == "MULTI_YEAR_AUTHORS"
+            and not citation.get("Uses Et Al")
+        ):
+            continue
+
+        # 同一處引註合寫多個年份時，同一個問題只報一次
+        style_issues = [
+            issue
+            for issue in style_issues
+            if (occurrence, issue) not in reported_style_issues
+        ]
+        reported_style_issues.update(
+            (occurrence, issue)
+            for issue in style_issues
+        )
+
         if style_issues:
             style_issues_by_index[index] = (
                 style_issues
@@ -2234,254 +2290,77 @@ def build_reports(
     # Citation -> Reference
     # ========================================================
 
+    # 每錯一處列一列，依內文出現順序，附上那一處的頁碼與前後文
     forward_rows = []
+    reported_name_mismatches = set()
 
-    for key, group_occurrences in (
-        citation_groups.items()
-    ):
+    for index, citation in enumerate(citations):
+        occurrence = citation_occurrence(citation)
+        issues = []
 
-        occurrence_indices = [
-            index
-            for index, citation in enumerate(
-                citations
-            )
-            if citation["Key"] == key
-        ]
+        # 合寫多個年份的問題，整個引註只報一次
+        if occurrence in multi_year_issues:
+            issues.append(multi_year_issues.pop(occurrence))
 
-        occurrences = list(group_occurrences)
+        # 姓名重音符號、大小寫；合寫多個年份時，同樣的姓名問題只報一次
+        mismatches = tuple(name_mismatches(citation, references))
 
-        matching_refs = [
-            ref
-            for ref in references
-            if ref["Citation Key"] == key
-        ]
-
-        occurrence_resolutions = []
-
-        for citation in occurrences:
-
-            resolution = resolve_citation(
-                citation,
-                references
-            )
-
-            resolved = set()
-
-            if resolution["Status"] == "MATCHED":
-                resolved.add(
-                    resolution[
-                        "Reference"
-                    ][
-                        "Reference No."
-                    ]
+        if mismatches and (
+            occurrence, mismatches
+        ) not in reported_name_mismatches:
+            reported_name_mismatches.add((occurrence, mismatches))
+            issues.append(
+                (
+                    "ACCENT_MISMATCH"
+                    if any("重音符號" in item[0] for item in mismatches)
+                    else "CASE_MISMATCH",
+                    "【校對人員查核修訂後，請作者確認】\n"
+                    + "；".join(
+                        f"姓名的{problem}不一致："
+                        f"內文為 {in_text}，References 為 {in_reference}"
+                        for problem, in_text, in_reference in mismatches
+                    )
+                    + "。請查核正確寫法後統一。",
                 )
-
-            occurrence_resolutions.append(
-                resolved
             )
 
-        all_occurrences_resolved = (
-            bool(occurrence_resolutions)
-            and all(
-                len(resolved) == 1
-                for resolved in occurrence_resolutions
-            )
+        # 作者未列完整、et al. 用法
+        issues.extend(
+            ("CITATION_STYLE", message)
+            for message in style_issues_by_index.get(index, [])
         )
 
-        unresolved_occurrences = []
+        # 對不到文獻
+        unmatched = unmatched_citation_issue(citation, references)
 
-        for citation, resolved in zip(
-            occurrences,
-            occurrence_resolutions,
-        ):
-            if len(resolved) != 1:
-                unresolved_occurrences.append(
-                    citation
-                )
-
-        style_occurrences = [
-            citation
-            for index, citation in zip(
-                occurrence_indices,
-                occurrences,
-            )
-            if index in style_issues_by_index
-        ]
-
-        # 正確存在就不用報 issue
-        if key in reference_keys and (
-            len(matching_refs) == 1
-            or all_occurrences_resolved
-        ) and not style_occurrences:
-            continue
-
-        issue_occurrences = []
-
-        for citation in (
-            unresolved_occurrences
-            + style_occurrences
-        ):
-            if citation not in issue_occurrences:
-                issue_occurrences.append(
-                    citation
-                )
-
-        if issue_occurrences:
-            occurrences = issue_occurrences
-
-        first = occurrences[0]
+        if unmatched:
+            issues.append(unmatched)
 
         same_author_years = sorted(
             {
                 ref["Year"]
                 for ref in references
-                if (
-                    ref[
-                        "Author Normalized"
-                    ]
-                    ==
-                    first[
-                        "Author Normalized"
-                    ]
-                )
-            }
-        )
-
-        citation_year = (
-            first["Year"]
-        )
-
-        same_base_year = [
-            y
-            for y in same_author_years
-            if (
-                base_year(y)
-                ==
-                base_year(
-                    citation_year
-                )
-            )
-        ]
-
-        # --------------------------------------------
-        # status
-        # --------------------------------------------
-
-        style_messages = []
-
-        for index, citation in zip(
-            occurrence_indices,
-            group_occurrences,
-        ):
-            if index in style_issues_by_index:
-                style_messages.extend(
-                    style_issues_by_index[index]
-                )
-
-        style_messages = list(
-            dict.fromkeys(style_messages)
-        )
-
-        if style_messages:
-
-            status = "CITATION_STYLE"
-
-            suggestion = "；".join(
-                style_messages
-            )
-
-        elif len(matching_refs) > 1:
-
-            status = "AMBIGUOUS_REFERENCE"
-
-            suggestion = (
-                "【直接加註解，請作者調整】存在多筆同姓氏同年份的 References。"
-                "請在內文引註加上第一作者名字首字縮寫。例：(Chen, Y., 2018)、(Chen, I., 2018)"
-            )
-
-        elif same_base_year:
-
-            status = (
-                "POSSIBLE_SUFFIX_MISMATCH"
-            )
-
-            suggestion = (
-                "【直接加註解，請作者調整】"
-                f"同一作者有其他 {base_year(citation_year)} 年的 References。"
-                "請同步確認內文引註與 References 的 a/b/c… 後綴。"
-                "例：(Smith, 2020a)、(Smith, 2020b)；"
-                "Smith, A. 2020a.、________. 2020b."
-            )
-
-        elif same_author_years:
-
-            status = (
-                "POSSIBLE_YEAR_MISMATCH"
-            )
-
-            same_author_references = "\n".join(
-                ref["Reference"]
-                for ref in references
                 if ref["Author Normalized"]
-                == first["Author Normalized"]
-            )
-
-            suggestion = (
-                "【校對人員查核修訂後，請作者確認】"
-                "請確認此筆 References 出版年份是否應為 "
-                f"{citation_year} (以紙本出版為準)。\n"
-                f"{same_author_references}"
-            )
-
-        else:
-
-            status = (
-                "MISSING_REFERENCE"
-            )
-
-            suggestion = (
-                "【直接加註解，請作者調整】\n"
-                "References 中未找到此筆文獻，請作者協助增補。"
-            )
-
-        forward_rows.append(
-            {
-                "Status": status,
-                "Citation":
-                    first[
-                        "Citation"
-                    ],
-                "First Author":
-                    first[
-                        "First Author"
-                    ],
-                "Citation Year":
-                    citation_year,
-                "Uses et al.":
-                    "是"
-                    if first.get("Uses Et Al")
-                    else "否",
-                "Occurrences":
-                    len(
-                        occurrences
-                    ),
-                "First Page":
-                    first[
-                        "Page"
-                    ],
-                "Reference Years "
-                "for Same Author":
-                    ", ".join(
-                        same_author_years
-                    ),
-                "Suggestion":
-                    suggestion,
-                "Example Context":
-                    first[
-                        "Context"
-                    ]
+                == citation["Author Normalized"]
             }
         )
+
+        for status, suggestion in issues:
+            forward_rows.append(
+                {
+                    "Status": status,
+                    "Citation": citation["Citation"],
+                    "First Author": citation["First Author"],
+                    "Citation Year": citation["Year"],
+                    "Uses et al.":
+                        "是" if citation.get("Uses Et Al") else "否",
+                    "Page": citation["Page"],
+                    "Reference Years for Same Author":
+                        ", ".join(same_author_years),
+                    "Suggestion": suggestion,
+                    "Context": citation["Context"],
+                }
+            )
 
 
     # ========================================================
@@ -2874,6 +2753,8 @@ def build_reports(
                     "Author Normalized",
                     "Paragraph",
                     "Position",
+                    "Sentence Start",
+                    "Years Text",
                     "Page"
                 ]
             }
@@ -3080,28 +2961,16 @@ if uploaded_file:
                 citations
             )
 
+            # 引註問題與全文檢查（細則 54 撇號、55 非引註括號）
+            # 合併成一份，依頁碼排序
             content_format_df = (
                 content_checker_module
                 .create_content_format_report(
-                    citations
-                )
-            )
-
-            # 全文檢查（細則 54 撇號、55 非引註括號），引註部分會略過
-            body_text_df = (
-                content_checker_module
-                .create_body_text_report(
+                    citations,
                     body_paragraphs,
-                    body_page_numbers,
-                    citations
+                    body_page_numbers
                 )
             )
-
-            if not body_text_df.empty:
-                content_format_df = pd.concat(
-                    [content_format_df, body_text_df],
-                    ignore_index=True
-                )
 
             unparsed_df = pd.DataFrame(
                 unparsed
@@ -3190,7 +3059,10 @@ if uploaded_file:
 
                 st.caption(
                     "只顯示找不到完全匹配 Reference "
-                    "、疑似年份 / a-b 後綴不一致，"
+                    "、疑似年份 / a-b 後綴不一致、"
+                    "姓名重音符號（ACCENT_MISMATCH）或大小寫（CASE_MISMATCH）不一致、"
+                    "合寫多個年份但作者不同（MULTI_YEAR_AUTHORS）"
+                    "或年份分隔寫法不符（YEAR_SEPARATOR），"
                     "或 et al. 使用規則不符合的 citation。"
                 )
 

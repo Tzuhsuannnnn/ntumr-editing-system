@@ -64,6 +64,8 @@ def is_repeated_author_marker(raw_reference):
 
     author_block = raw_reference[:date_match.start()]
     author_block = re.sub(r"^\s*\d+\s*[.)]\s*", "", author_block)
+    # 年份寫成 (2013) 時，左括號不屬於作者
+    author_block = author_block.rstrip(" \t\r\n\xa0(（")
     author_block = author_block.strip().strip(".").strip()
     return bool(
         "_" in author_block

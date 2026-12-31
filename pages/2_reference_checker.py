@@ -8,7 +8,6 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import quote
 import requests
-from io import BytesIO
 from reference_checker.author_rules import (
     find_duplicate_author_rows,
     normalize_author_block,
@@ -23,9 +22,18 @@ from reference_checker import (
     classify_doc_type,
     common_format_checks,
     metadata_labels,
-    load_reference_rich_text,
+)
+from utils.docx_reader import (
+    DEFAULT_REFERENCE_HEADING,
+    DEFAULT_STOP_HEADING,
+    REFERENCE_HEADING_HELP,
+    STOP_HEADING_HELP,
+    read_entries,
+    reference_entries,
+    segmentation_warnings,
 )
 from utils.page_text import (
+    HEADING_REMINDER,
     REFERENCE_DESCRIPTION,
     REFERENCE_ICON,
     REFERENCE_NAME,
@@ -40,7 +48,7 @@ st.set_page_config(page_title=REFERENCE_NAME, layout="wide")
 st.page_link("app.py", label="回首頁", icon="🏠")
 st.title(f"{REFERENCE_ICON} {REFERENCE_TITLE}")
 st.markdown(REFERENCE_DESCRIPTION)
-st.caption("檔案需包含 Reference 欄位，DOI 欄位可有可無。排序只檢查可由 Crossref 資料辨識的英文文獻。")
+st.caption("請上傳論文全文 .docx 檔，程式會自動找出 References，每一段當作一筆文獻。排序只檢查可由 Crossref 資料辨識的英文文獻。")
 
 st.sidebar.header("設定參數")
 email = st.sidebar.text_input(
@@ -51,9 +59,20 @@ identity_threshold = st.sidebar.slider(
     "無 DOI / DOI 疑似錯誤時：最低文獻身份匹配信心",
     0.50, 0.95, 0.72, 0.01
 )
+reference_heading = st.sidebar.text_input(
+    "References 章節標題",
+    value=DEFAULT_REFERENCE_HEADING,
+    help=REFERENCE_HEADING_HELP,
+)
+stop_heading = st.sidebar.text_input(
+    "References 結束標題（可留空）",
+    value=DEFAULT_STOP_HEADING,
+    help=STOP_HEADING_HELP,
+)
+st.warning(HEADING_REMINDER, icon="⚠️")
 uploaded_file = st.file_uploader(
-    "選擇要查驗的 Excel 或 CSV 檔案",
-    type=["xlsx", "csv"]
+    "上傳論文全文 Word 檔案",
+    type=["docx"]
 )
 
 
@@ -168,7 +187,10 @@ def extract_year_from_reference(raw_text):
 def extract_author_block(raw_text):
     raw_text = str(raw_text)
     m = re.search(r"\b(?:19|20)\d{2}[a-z]?\b", raw_text)
-    return raw_text[:m.start()].strip() if m else raw_text.strip()
+    if not m:
+        return raw_text.strip()
+    # 年份寫成 (2013) 時，左括號不屬於作者，留著會讓最後一位作者解析不到
+    return raw_text[:m.start()].rstrip(" \t\r\n\xa0(（")
 
 
 def parse_reference_authors(raw_text, previous_authors=None):
@@ -181,7 +203,7 @@ def parse_reference_authors(raw_text, previous_authors=None):
         return [dict(author) for author in previous_authors or []]
 
     block = re.sub(r",?\s+\band\b\s+", ", ", block, flags=re.I)
-    block = re.sub(r",?\s*&\s+", ", ", block)
+    block = re.sub(r",?\s*(?:&\s+|＆\s*)", ", ", block)
 
     pattern = re.compile(
         r"""
@@ -220,7 +242,7 @@ def parse_reference_authors(raw_text, previous_authors=None):
 
 def text_after_year(raw_text):
     raw_text = str(raw_text)
-    m = re.search(r"\b(?:19|20)\d{2}[a-z]?\b[\s\.,:;]*", raw_text)
+    m = re.search(r"\b(?:19|20)\d{2}[a-z]?\b[\s\.,:;)）]*", raw_text)
     return raw_text[m.end():].strip() if m else ""
 
 
@@ -1438,57 +1460,72 @@ def verify_reference(
 # ============================================================
 if uploaded_file:
     try:
-        if uploaded_file.name.lower().endswith(".xlsx"):
-            excel_bytes = uploaded_file.getvalue()
-            df = pd.read_excel(BytesIO(excel_bytes))
-        else:
-            excel_bytes = None
-            df = pd.read_csv(uploaded_file)
-
-        st.subheader("📋 原始數據預覽")
-        st.dataframe(df.head(10), use_container_width=True)
-
-        columns = list(df.columns)
-        ref_default = columns.index("Reference") if "Reference" in columns else 0
-
-        reference_column = st.selectbox(
-            "請選擇 Reference 欄位",
-            options=columns,
-            index=ref_default,
+        entries = reference_entries(
+            read_entries(uploaded_file),
+            reference_heading,
+            stop_heading,
         )
 
-        doi_options = ["不使用 DOI 欄位"] + columns
-        doi_default = doi_options.index("DOI") if "DOI" in columns else 0
-        doi_column = st.selectbox(
-            "DOI 欄位（若沒有可選『不使用 DOI 欄位』）",
-            options=doi_options,
-            index=doi_default,
+        if entries is None:
+            st.error(
+                "❌ 找不到參考文獻章節。請在左側的「References 章節標題」"
+                "填入稿件使用的標題。"
+            )
+            st.stop()
+
+        if not entries:
+            st.error("❌ 參考文獻標題後面沒有找到任何文獻，請確認稿件內容。")
+            st.stop()
+
+        # 先列出來讓人確認分段，再開始檢查
+        preview_df = pd.DataFrame(
+            [
+                {
+                    "序號": number,
+                    "文獻": entry.text,
+                    "提醒": segmentation_warnings(entry.text),
+                }
+                for number, entry in enumerate(entries, start=1)
+            ]
+        )
+        suspicious_df = preview_df[preview_df["提醒"] != ""]
+
+        st.subheader(f"📋 找到 {len(entries)} 筆文獻")
+        st.caption(
+            "請先確認筆數和每一筆的分段。需要修改時，請改 Word 後重新上傳。"
         )
 
-        if st.button("🚀 開始文獻類型分流與自動校對", type="primary"):
+        column_config = {
+            "序號": st.column_config.NumberColumn(width=60),
+            "文獻": st.column_config.TextColumn(width="large"),
+        }
+
+        if not suspicious_df.empty:
+            st.warning(f"有 {len(suspicious_df)} 筆的分段可能有問題，請先確認：")
+            st.dataframe(
+                suspicious_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config=column_config,
+            )
+
+        st.dataframe(
+            preview_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config=column_config,
+        )
+
+        if st.button(
+            f"🚀 確認無誤，開始校對 {len(entries)} 筆文獻", type="primary"
+        ):
             st.info("正在連線 Crossref、辨識文獻類型並進行對應格式比對，請稍候……")
 
             results = []
             progress_bar = st.progress(0)
             status_text = st.empty()
-            total = len(df)
-            rich_text_by_row, rich_text_error = (
-                load_reference_rich_text(excel_bytes, reference_column)
-                if excel_bytes is not None
-                else ({}, "")
-            )
-            if rich_text_error:
-                st.warning(
-                    f"{rich_text_error} 文字與 Metadata 校對仍會繼續，斜體檢查將標記為人工確認。"
-                )
-
-            reference_texts = (
-                df[reference_column]
-                .fillna("")
-                .astype(str)
-                .str.strip()
-                .tolist()
-            )
+            total = len(entries)
+            reference_texts = [entry.text for entry in entries]
             author_keys = [
                 normalize_author_block(extract_author_block(raw_ref))
                 if extract_year_from_reference(raw_ref)
@@ -1499,22 +1536,15 @@ if uploaded_file:
             sort_records = []
             previous_reference_authors = []
 
-            for pos, (_, row) in enumerate(df.iterrows()):
-                raw_ref = reference_texts[pos]
+            for pos, raw_ref in enumerate(reference_texts):
 
-                # 優先取 Reference 本身 DOI；沒有才用 DOI 欄位
                 supplied_doi = extract_doi(raw_ref)
-
-                if not supplied_doi and doi_column != "不使用 DOI 欄位":
-                    value = row.get(doi_column, "")
-                    if pd.notna(value):
-                        supplied_doi = normalize_doi(value)
 
                 try:
                     verified = verify_reference(
                         raw_ref,
                         supplied_doi,
-                        rich_text_runs=rich_text_by_row.get(pos),
+                        rich_text_runs=entries[pos].runs,
                         previous_authors=previous_reference_authors,
                     )
                 except requests.exceptions.Timeout:

@@ -4,6 +4,7 @@ from typing import Iterable
 import pandas as pd
 
 from utils.lang import is_chinese
+from utils.years import collapse_years
 
 
 RULES = {
@@ -120,8 +121,8 @@ def check_rule_2(row):
         if problem:
             return [_issue(row, 2, problem)]
 
-        work_parts = re.split(r"[;；]", _strip_brackets(text))
-        for work in work_parts:
+        # 只看這一筆，同一括號裡別筆的錯由別筆自己報
+        for work in [_strip_brackets(row.get("Citation") or text)]:
             names = re.split(r",", work)
             if len(names) >= 3:
                 if re.search(r"\band\b", work, re.I):
@@ -138,9 +139,8 @@ def check_rule_3(row):
     if str(row.get("Citation Type") or "") != "Parenthetical":
         return []
 
-    text = _text(row)
-    works = re.split(r"[;；]", _strip_brackets(text))
-    for work in works:
+    # 只看這一筆，同一括號裡別筆的錯由別筆自己報
+    for work in [_strip_brackets(row.get("Citation") or _text(row))]:
         work = work.strip()
         if re.search(YEAR_PATTERN, work) and re.search(r"[A-Za-z\u3400-\u9fff]", work):
             # 中文作者用全形「，」，英文作者用半形「,」
@@ -253,8 +253,9 @@ def check_rule_9(row):
             return [_issue(row, 9, "括號外引用應寫成「人名 et al. (年份)」")]
 
     if citation_type == "Parenthetical":
-        works = re.split(r"[;；]", _strip_brackets(text))
-        for work in works:
+        # 只看這一筆，同一括號裡別筆的錯由別筆自己報
+        text = str(row.get("Citation") or text)
+        for work in [_strip_brackets(text)]:
             work = work.strip()
             if not re.search(r"\bet\s+al\.?", work, re.I):
                 continue
@@ -331,7 +332,21 @@ def check_rule_11(row):
     return []
 
 
+def _single_year_row(row):
+    """合寫多個年份（Smith, 2020, 2024）時只留一個，其他規則照一般引註檢查。
+
+    年份之間的寫法與作者是否相同，由「內文引註與文獻一致性」對照 References 檢查。
+    """
+    return {
+        **row,
+        "Citation": collapse_years(row.get("Citation")),
+        "Citation in Text": collapse_years(_text(row)),
+    }
+
+
 def check_citation_format(row):
+    original = row
+    row = _single_year_row(row)
     issues = []
     for check in (
         check_rule_1,
@@ -348,13 +363,43 @@ def check_citation_format(row):
         check_rule_54,
     ):
         issues.extend(check(row))
+    for issue in issues:
+        # 規則 1、8 和 11 的部分檢查是看整個括號，同一括號只算一處
+        whole_bracket = issue["Rule"] in {1, 8} or issue[
+            "Problem"
+        ].startswith("括號內多篇文獻中")
+        issue["_place"] = (
+            original.get("Paragraph"),
+            issue["Context"]
+            if whole_bracket
+            else (original.get("Position"), str(original.get("Citation"))),
+        )
+        issue["_order"] = (
+            original.get("Paragraph") or 0,
+            original.get("Position") or 0,
+        )
+        # 報告仍顯示原本的寫法
+        issue["Citation"] = str(original.get("Citation") or "").strip()
+        issue["Citation in Text"] = _text(original)
     return issues
 
 
-def create_content_format_report(citations: Iterable[dict]) -> pd.DataFrame:
+def create_content_format_report(
+    citations: Iterable[dict],
+    paragraphs=(),
+    page_numbers=None,
+) -> pd.DataFrame:
+    """內文格式問題，依頁碼排序，同一頁內依內文出現的順序。
+
+    有給 paragraphs 時，正文的撇號與括號（細則 54、55）也一起檢查。
+    """
+    citations = list(citations)
     rows = []
     for citation in citations:
         rows.extend(check_citation_format(citation))
+    for row in _body_text_rows(paragraphs, page_numbers, citations):
+        rows.append({**row, "_place": row["_order"]})
+    rows.sort(key=lambda row: (row["Page"] or 0, row["_order"]))
 
     columns = [
         "Rule",
@@ -371,16 +416,18 @@ def create_content_format_report(citations: Iterable[dict]) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame(columns=columns)
 
+    # 每錯一處列一列；只去掉同一處的重複（合寫多個年份時，同一處會讀成好幾筆）
     return (
         pd.DataFrame(rows)
         .drop_duplicates(
             subset=[
+                "_place",
                 "Rule",
-                "Citation",
                 "Citation in Text",
                 "Problem",
             ]
         )
+        .drop(columns=["_place", "_order"])
         .reset_index(drop=True)
     )
 
@@ -421,6 +468,7 @@ def _inside(position_start, position_end, spans):
 
 def _body_issue(rule_number, target, paragraph, start, page, problem):
     return {
+        "_start": start,
         "Rule": rule_number,
         "Rule Name": RULES[rule_number],
         "Status": "需檢查",
@@ -495,7 +543,7 @@ def check_body_brackets(paragraph, citation_spans=(), page=None):
     return issues
 
 
-def create_body_text_report(paragraphs, page_numbers=None, citations=()):
+def _body_text_rows(paragraphs, page_numbers=None, citations=()):
     """逐段檢查全文（細則 54、55）。citations 是一致性頁讀到的引註，用來略過引註。"""
     citation_texts_by_paragraph = {}
     for citation in citations or ():
@@ -509,9 +557,18 @@ def create_body_text_report(paragraphs, page_numbers=None, citations=()):
         paragraph = str(paragraph or "")
         page = page_numbers[index - 1] if page_numbers and index - 1 < len(page_numbers) else index
         spans = _citation_spans(paragraph, citation_texts_by_paragraph.get(index, ()))
-        rows.extend(check_body_apostrophes(paragraph, spans, page))
-        rows.extend(check_body_brackets(paragraph, spans, page))
+        for issue in (
+            check_body_apostrophes(paragraph, spans, page)
+            + check_body_brackets(paragraph, spans, page)
+        ):
+            issue["_order"] = (index, issue.pop("_start"))
+            rows.append(issue)
+    return rows
 
+
+def create_body_text_report(paragraphs, page_numbers=None, citations=()):
+    """只列正文的問題（細則 54、55）。"""
+    rows = _body_text_rows(paragraphs, page_numbers, citations)
     columns = ["Rule", "Rule Name", "Status", "Citation", "Citation in Text",
                "Citation Type", "Context", "Page", "Problem"]
     return pd.DataFrame(rows, columns=columns)

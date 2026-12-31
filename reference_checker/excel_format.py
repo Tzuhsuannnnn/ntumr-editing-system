@@ -106,7 +106,7 @@ def check_italic_formatting(raw_text, runs, doc_type, parsed):
     if not runs:
         return {
             "status": "NOT_VERIFIABLE",
-            "detail": "【斜體 / 格式未核對】Excel 未提供可讀取的 Rich Text 格式。",
+            "detail": "【斜體 / 格式未核對】未讀到 Word 的斜體格式。",
         }
 
     targets = []

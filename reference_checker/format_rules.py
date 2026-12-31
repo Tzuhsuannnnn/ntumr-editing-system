@@ -15,6 +15,26 @@ ISSUE_RANGE_PATTERN = re.compile(
     r"[A-Za-z]?\d+[A-Za-z]?(?:\s*[-‐‑‒–—−]\s*[A-Za-z]?\d+[A-Za-z]?)+",
     flags=re.I,
 )
+# 作者之間的 &：前面或後面要有名字縮寫（或前面是省略作者的 ...），
+# 才不會誤報 Johnson & Johnson 這類機構名稱
+_INITIALS = r"[^\W\d_](?:\.|\b)(?:[\s\-‐‑]*[^\W\d_](?:\.|\b)){0,5}"
+AUTHOR_AMPERSAND_PATTERN = re.compile(
+    rf",\s*{_INITIALS}(?:,?\s*(?:Jr|Sr|II|III|IV)\b\.?)?"
+    r"\s*(?P<comma>,?)\s*[&＆]"
+    r"|(?:\.\s*\.\s*\.|…)\s*(?P<comma3>,?)\s*[&＆]"
+    # & 後面是「姓, 縮寫.」：Yeh, Yu Ho, & Hsu, J.
+    r"|(?P<comma4>,?)\s*[&＆]\s*[^\W\d_][^,&＆]*,\s*[A-Z]\."
+    # 姓與縮寫間漏逗號：Burtscher J, & Lee K
+    r"|[^\W\d_]{2,}\s+[A-Z]{1,3}\.?\s*(?P<comma2>,?)\s*[&＆]"
+    r"(?=\s*[^\W\d_][^,&＆]*(?:,\s*[A-Z]\b|\s[A-Z]{1,3}\.?\s*[(（]?\s*$))",
+    flags=re.UNICODE,
+)
+# 名字縮寫之間的連字號：Z.-L.、Z-L.；姓氏的連字號（Graf-Drasch）前後不是單一字母，不會符合
+HYPHENATED_INITIALS_PATTERN = re.compile(
+    r"(?<![^\W_])(?<![-‐‑‒–—−])"
+    r"[^\W\d_]\.?(?:\s*[-‐‑‒–—−]\s*[^\W\d_]\.?)+"
+    r"(?![^\W_]|[-‐‑‒–—−])"
+)
 RETRIEVAL_DATE_PATTERN = re.compile(
     r"(?:\b(?:retrieved|accessed|search date|date accessed)\b|"
     r"檢索日期|搜尋日期|查閱日期|取用日期)"
@@ -114,19 +134,68 @@ def common_format_checks(
             else "."
         )
         punctuation_name = "逗號" if punctuation == "，" else "句點"
-        if not before_year.rstrip().endswith(punctuation):
-            findings.append(
-                _result(f"【格式需查核】年份前應接{punctuation_name}。")
+        if re.search(r"[(（]\s*$", before_year) and re.match(
+            r"\s*[)）]", after_year
+        ):
+            example = (
+                "王大明，2013，"
+                if punctuation == "，"
+                else "Tushman, M. L. 2013."
             )
-        if not re.match(r"\s*" + re.escape(punctuation), after_year):
             findings.append(
-                _result(f"【格式需查核】年份後應接{punctuation_name}。")
+                _result(
+                    "【格式需查核】References 中年份不能有括號，"
+                    f"年份前後應接{punctuation_name}。例：{example}"
+                )
             )
+        else:
+            if not before_year.rstrip().endswith(punctuation):
+                findings.append(
+                    _result(f"【格式需查核】年份前應接{punctuation_name}。")
+                )
+            if not re.match(r"\s*" + re.escape(punctuation), after_year):
+                findings.append(
+                    _result(f"【格式需查核】年份後應接{punctuation_name}。")
+                )
 
     author_block = text[:year_match.start()] if year_match else text
     if re.search(r"\band\b", author_block, flags=re.I):
         if not re.search(r",\s*and\b", author_block, flags=re.I):
             findings.append(_result("【格式需查核】兩位或兩位以上作者的 and 前面應有逗號。"))
+
+    ampersand = AUTHOR_AMPERSAND_PATTERN.search(author_block)
+    if ampersand:
+        if any(ampersand.groupdict().values()):
+            findings.append(
+                _result("【格式需查核】作者之間應使用 and，不能使用 &。")
+            )
+        else:
+            findings.append(
+                _result(
+                    "【格式需查核】作者之間應使用 and，不能使用 &，"
+                    "且 and 前面應有逗號。"
+                )
+            )
+
+    if year_match:
+        corrections = dict.fromkeys(
+            f"{match.group(0)} 應改為 "
+            + " ".join(
+                f"{letter}."
+                for letter in re.findall(r"[^\W\d_]", match.group(0))
+            )
+            for match in HYPHENATED_INITIALS_PATTERN.finditer(author_block)
+            # 沒有句點時，前面要是「姓, 」才算縮寫
+            if "." in match.group(0)
+            or author_block[:match.start()].rstrip().endswith(",")
+        )
+        if corrections:
+            findings.append(
+                _result(
+                    "【格式需查核】作者名字縮寫之間不應使用連字號，"
+                    "應使用半形空格。" + "；".join(corrections)
+                )
+            )
 
     # 主副標題之間用了連續連字號「--」（網址、DOI 內的不算）
     if re.search(r"-{2,}", URL_PATTERN.sub("", text)):
